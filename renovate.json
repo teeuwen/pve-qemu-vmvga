@@ -1,0 +1,38 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "customDatasources": {
+    "dxvk-native": {
+      "description": "DXVK releases that include the Linux library; some don't",
+      "defaultRegistryUrlTemplate": "https://api.github.com/repos/doitsujin/dxvk/releases?per_page=100",
+      "transformTemplates": [
+        "{\"sourceUrl\": \"https://github.com/doitsujin/dxvk\", \"releases\": [$[prerelease = false].($v := tag_name; $t := published_at; assets[name = \"dxvk-native-\" & $substringAfter($v, \"v\") & \"-steamrt-sniper.tar.gz\" and digest].{\"version\": $v, \"releaseTimestamp\": $t, \"digest\": $substringAfter(digest, \"sha256:\")})]}"
+      ]
+    }
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Sources in versions.env",
+      "managerFilePatterns": [
+        "/^versions\\.env$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+) versioning=(?<versioning>\\S+)(?: registryUrl=(?<registryUrl>\\S+))?\\n[A-Z_]+=(?<currentValue>\\S+)(?:\\n[A-Z_]+_(?:COMMIT|SHA256)=(?<currentDigest>\\S+))?"
+      ]
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "CI cannot test 3D, so a person merges these",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "automerge": false,
+      "separateMajorMinor": false
+    }
+  ]
+}

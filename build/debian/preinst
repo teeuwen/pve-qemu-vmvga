@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Move Proxmox's /usr/bin/kvm link aside, so this package can put its wrapper there.
+set -e
+K=/usr/bin/kvm; D=/usr/bin/kvm.distrib
+case "$1" in install|upgrade)
+    owner=$(dpkg-divert --listpackage $K)
+    if [ -z "$owner" ]; then
+        dpkg-divert --quiet --package qemu-vmvga --rename --divert $D --add $K
+        # keep VMs startable until the wrapper is unpacked
+        [ -e $K ] || ln -s qemu-system-x86_64 $K
+    elif [ "$owner" != qemu-vmvga ]; then
+        echo "qemu-vmvga: $K is already diverted by $owner" >&2
+        exit 1
+    fi ;;
+esac

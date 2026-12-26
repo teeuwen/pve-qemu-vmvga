@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -e
+K=/usr/bin/kvm; D=/usr/bin/kvm.distrib
+restore() {
+    [ "$(dpkg-divert --listpackage $K)" = qemu-vmvga ] || return 0
+    [ -L $K ] && rm -f $K               # temporary link from preinst
+    [ -e $K ] && return 0               # a working wrapper is still there
+    dpkg-divert --quiet --package qemu-vmvga --rename --divert $D --remove $K
+}
+case "$1" in
+    remove|abort-install) restore ;;
+    abort-upgrade) [ -L $K ] && restore ;;
+    purge) rm -rf /etc/qemu-vmvga ;;
+esac
+exit 0

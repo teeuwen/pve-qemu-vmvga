@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -e
+if [ "$1" = configure ]; then
+    mkdir -p /etc/qemu-vmvga
+    [ -e /etc/qemu-vmvga/vmids ] || echo '# VM IDs that use the vmvga QEMU, one per line' >/etc/qemu-vmvga/vmids
+    if [ "$(cat /sys/module/kvm/parameters/enable_vmware_backdoor 2>/dev/null)" != Y ]; then
+        echo "qemu-vmvga: 3D needs the KVM option enable_vmware_backdoor=Y" >&2
+    fi
+fi

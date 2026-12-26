@@ -1,0 +1,693 @@
+diff --git a/hw/display/vmware_vga.c b/hw/display/vmware_vga.c
+index 40eb383..96af501 100644
+--- a/hw/display/vmware_vga.c
++++ b/hw/display/vmware_vga.c
+@@ -594,6 +594,7 @@ struct vmsvga_state_s {
+     bool debug;
+     bool enable_3d;
+     char *vgpu;
++    uint32_t surface_mb;   /* surface memory budget (MiB), property surface_mb */
+     enum vmsvga_vgpu_generation_e vgpu_generation;
+     /* Guest-visible renderer capabilities are latched during realization. */
+     bool svga3d_capable;
+@@ -3494,14 +3495,21 @@ static void vmsvga_objects_clear(struct vmsvga_state_s *s)
+ static inline size_t
+ vmsvga_surface_memory_size(const struct vmsvga_state_s *s)
+ {
+-    (void)s;
+-    return VMSVGA_SURFACE_MEMORY_SIZE;
++    /* Default 512 MiB.  Large D3D9 games (Halo Online: >5000 resources, with
++     * system-memory and default-pool copies) exhaust that, and every surface
++     * defined afterwards is refused silently, dropping all draws using it.
++     * Clamped to 64..3072 MiB so vram + budget fits the 32-bit
++     * SVGA_REG_MEMORY_SIZE. */
++    uint32_t mb = s->surface_mb ? s->surface_mb : VMSVGA_SURFACE_MEMORY_SIZE / (1024U * 1024U);
++
++    mb = MAX(64U, MIN(mb, 3072U));
++    return (size_t)mb * 1024U * 1024U;
+ }
+ 
+ static inline uint32_t
+ vmsvga_memory_size(const struct vmsvga_state_s *s)
+ {
+-    return s->vga.vram_size + VMSVGA_SURFACE_MEMORY_SIZE;
++    return s->vga.vram_size + (uint32_t)vmsvga_surface_memory_size(s);
+ }
+ 
+ static inline bool vmsvga_object_layout(uint32_t type, uint32_t width,
+@@ -10578,6 +10586,11 @@ static void vmsvga_reset(DeviceState *dev)
+     vmsvga_cursor_cache_clear(s);
+     vmsvga_cursor_source_clear(s);
+     vmsvga_cursor_mob_clear(s);
++    /* A direct scanout points into a guest surface that objects_clear frees. */
++    if (s->screen_direct_active) {
++        vmsvga_console_release_storage(s, s->screen_direct_base,
++                                       s->screen_direct_size);
++    }
+     vmsvga_objects_clear(s);
+ #ifdef CONFIG_PIXMAN
+     vmsvga_palette_rebuild(s);
+@@ -11870,6 +11883,8 @@ static VMVGA_PROPERTY_QUALIFIER Property vga_vmware_properties[] = {
+       DEFINE_PROP_BOOL("3d", struct pci_vmsvga_state_s,
+                        chip.enable_3d, true),
+       DEFINE_PROP_STRING("vgpu", struct pci_vmsvga_state_s, chip.vgpu),
++      DEFINE_PROP_UINT32("surface_mb", struct pci_vmsvga_state_s,
++                         chip.surface_mb, 512),
+       VMVGA_PROPERTY_END
+ };
+ 
+diff --git a/hw/display/vmware_vga_3d.c b/hw/display/vmware_vga_3d.c
+index d079579..067d432 100644
+--- a/hw/display/vmware_vga_3d.c
++++ b/hw/display/vmware_vga_3d.c
+@@ -6143,6 +6143,9 @@ static uint64_t vmsvga3d_bit_mask(uint32_t bits)
+     return (UINT64_C(1) << bits) - 1;
+ }
+ 
++/* Largest pixel the CPU clear handles (A32B32G32R32F). */
++#define VMSVGA3D_CLEAR_PIXEL_MAX 16u
++
+ static uint64_t vmsvga3d_scale_u8(uint32_t value, uint32_t bits)
+ {
+     uint64_t mask = vmsvga3d_bit_mask(bits);
+@@ -6176,40 +6179,189 @@ static void vmsvga3d_store_le(uint8_t *data, uint32_t bytes,
+     }
+ }
+ 
+-static bool vmsvga3d_clear_color_value(SVGA3dSurfaceFormat format,
+-                                        uint32_t color, uint32_t *value,
+-                                        uint32_t *bytes)
++/*
++ * Fill a clipped rectangle of a shadow image with one pixel (bytes long,
++ * up to 16 for 128-bit formats).  The first row is built by doubling copies
++ * of the first pixel and then copied to the other rows: the same bytes as a
++ * per-pixel store loop, at memory speed.
++ */
++static void vmsvga3d_fill_rect_pixel(VMSVGA3DSurfaceImage *image,
++                                     const SVGA3dRect *rect, uint32_t bytes,
++                                     const uint8_t *pixel)
++{
++    uint8_t *first = image->data + (uint64_t)rect->y * image->pitch +
++                     (uint64_t)rect->x * bytes;
++    size_t row_bytes = (size_t)rect->w * bytes;
++    size_t filled = bytes;
++    uint32_t y;
++
++    if (rect->w == 0 || rect->h == 0) {
++        return;
++    }
++    memcpy(first, pixel, bytes);
++    while (filled < row_bytes) {
++        size_t chunk = MIN(filled, row_bytes - filled);
++
++        memcpy(first + filled, first, chunk);
++        filled += chunk;
++    }
++    for (y = 1; y < rect->h; y++) {
++        memcpy(first + (uint64_t)y * image->pitch, first, row_bytes);
++    }
++}
++
++/* Same with a packed little-endian value of up to 4 bytes. */
++static void vmsvga3d_fill_rect(VMSVGA3DSurfaceImage *image,
++                               const SVGA3dRect *rect, uint32_t bytes,
++                               uint32_t value)
++{
++    uint8_t pixel[4];
++
++    vmsvga3d_store_le(pixel, MIN(bytes, 4u), value);
++    vmsvga3d_fill_rect_pixel(image, rect, MIN(bytes, 4u), pixel);
++}
++
++/* IEEE binary16 from binary32, round to nearest even. */
++static uint16_t vmsvga3d_float_to_half(float f)
++{
++    uint32_t x;
++    uint32_t sign;
++    uint32_t mant;
++    int32_t exp;
++
++    memcpy(&x, &f, sizeof(x));
++    sign = (x >> 16) & 0x8000u;
++    exp = (int32_t)((x >> 23) & 0xffu);
++    mant = x & 0x7fffffu;
++    if (exp == 0xff) {
++        return (uint16_t)(sign | 0x7c00u | (mant ? 0x200u : 0));
++    }
++    exp -= 127 - 15;
++    if (exp >= 0x1f) {
++        return (uint16_t)(sign | 0x7c00u);
++    }
++    if (exp <= 0) {
++        uint32_t shift;
++        uint32_t half;
++
++        if (exp < -10) {
++            return (uint16_t)sign;
++        }
++        mant |= 0x800000u;
++        shift = (uint32_t)(14 - exp);
++        half = mant >> shift;
++        if ((mant >> (shift - 1)) & 1u &&
++            ((half & 1u) || (mant & ((1u << (shift - 1)) - 1u)))) {
++            half++;
++        }
++        return (uint16_t)(sign | half);
++    }
++    {
++        uint32_t half = sign | ((uint32_t)exp << 10) | (mant >> 13);
++
++        if ((mant & 0x1000u) && ((half & 1u) || (mant & 0xfffu))) {
++            half++; /* may carry into the exponent: still correct */
++        }
++        return (uint16_t)half;
++    }
++}
++
++/* OR bits [shift, shift + bits) of a little-endian pixel with value. */
++static void vmsvga3d_pixel_put_bits(uint8_t *pixel, uint32_t shift,
++                                    uint32_t bits, uint64_t value)
++{
++    uint32_t i;
++
++    for (i = 0; i < bits; i++) {
++        if ((value >> i) & 1u) {
++            pixel[(shift + i) / 8] |= (uint8_t)(1u << ((shift + i) % 8));
++        }
++    }
++}
++
++/*
++ * Convert a D3D9 clear colour (A8R8G8B8) to one pixel of the given colour
++ * format: normalized integer channels of any width, and 16/32-bit float
++ * channels (the D3D9 R16F, G16R16F, A16B16G16R16F, R32F, G32R32F and
++ * A32B32G32R32F render targets), up to 16 bytes per pixel.
++ */
++static bool vmsvga3d_clear_color_pixel(SVGA3dSurfaceFormat format,
++                                       uint32_t color, uint8_t *pixel,
++                                       uint32_t *bytes)
+ {
+     const struct svga3d_surface_desc *desc = svga3dsurface_get_desc(format);
+-    uint64_t packed = 0;
++    bool fp;
++    const uint32_t components[4] = {
++        color & 0xff,          /* blue */
++        (color >> 8) & 0xff,   /* green */
++        (color >> 16) & 0xff,  /* red */
++        (color >> 24) & 0xff,  /* alpha */
++    };
++    const uint32_t depth[4] = {
++        desc->bitDepth.blue, desc->bitDepth.green, desc->bitDepth.red,
++        desc->bitDepth.alpha,
++    };
++    const uint32_t offset[4] = {
++        desc->bitOffset.blue, desc->bitOffset.green, desc->bitOffset.red,
++        desc->bitOffset.alpha,
++    };
++    uint32_t i;
+ 
+     if (desc->format != format || desc->block_size.width != 1 ||
+         desc->block_size.height != 1 || desc->block_size.depth != 1 ||
+-        desc->bytes_per_block == 0 || desc->bytes_per_block > sizeof(*value) ||
++        desc->bytes_per_block == 0 ||
++        desc->bytes_per_block > VMSVGA3D_CLEAR_PIXEL_MAX ||
+         !(desc->block_desc & SVGA3DBLOCKDESC_COLOR) ||
+-        !(desc->block_desc & SVGA3DBLOCKDESC_NORM) ||
+-        (desc->block_desc & (SVGA3DBLOCKDESC_COMPRESSED | SVGA3DBLOCKDESC_FP |
++        (desc->block_desc & (SVGA3DBLOCKDESC_COMPRESSED |
+                              SVGA3DBLOCKDESC_PLANAR_YUV |
+                              SVGA3DBLOCKDESC_2PLANAR_YUV |
+                              SVGA3DBLOCKDESC_3PLANAR_YUV))) {
+         return false;
+     }
++    fp = (desc->block_desc & SVGA3DBLOCKDESC_FP) != 0;
++    if (!fp && !(desc->block_desc & SVGA3DBLOCKDESC_NORM)) {
++        return false;
++    }
++
++    memset(pixel, 0, desc->bytes_per_block);
++    for (i = 0; i < 4; i++) {
++        uint32_t bits = depth[i];
++        uint32_t shift = offset[i];
+ 
+-#define VMSVGA3D_PACK_CHANNEL(component, channel) do {                        \
+-      uint32_t bits = desc->bitDepth.channel;                                   \
+-      uint32_t shift = desc->bitOffset.channel;                                 \
+-      if (bits > 32 || shift >= 32 || (bits != 0 && bits > 32 - shift)) {      \
+-          return false;                                                            \
+-      };                                                                         \
+-      packed |= vmsvga3d_scale_u8((component), bits) << shift;                  \
+-  } while (0)
+-    VMSVGA3D_PACK_CHANNEL(color & 0xff, blue);
+-    VMSVGA3D_PACK_CHANNEL((color >> 8) & 0xff, green);
+-    VMSVGA3D_PACK_CHANNEL((color >> 16) & 0xff, red);
+-    VMSVGA3D_PACK_CHANNEL((color >> 24) & 0xff, alpha);
+-#undef VMSVGA3D_PACK_CHANNEL
++        if (bits == 0) {
++            continue;
++        }
++        if (shift + bits > desc->bytes_per_block * 8) {
++            return false;
++        }
++        if (fp) {
++            float value = components[i] / 255.0f;
++
++            if (shift % 8 != 0) {
++                return false;
++            }
++            if (bits == 16) {
++                uint16_t h = cpu_to_le16(vmsvga3d_float_to_half(value));
++
++                memcpy(pixel + shift / 8, &h, sizeof(h));
++            } else if (bits == 32) {
++                uint32_t f;
++
++                memcpy(&f, &value, sizeof(f));
++                f = cpu_to_le32(f);
++                memcpy(pixel + shift / 8, &f, sizeof(f));
++            } else {
++                return false; /* packed floats (R11G11B10) */
++            }
++        } else {
++            if (bits > 32) {
++                return false;
++            }
++            vmsvga3d_pixel_put_bits(pixel, shift, bits,
++                                    vmsvga3d_scale_u8(components[i], bits));
++        }
++    }
+ 
+-    *value = (uint32_t)packed;
+     *bytes = desc->bytes_per_block;
+     return true;
+ }
+@@ -6222,12 +6374,12 @@ static bool vmsvga3d_clear_color_image(VMSVGA3DSurface *surface,
+                                         bool execute)
+ {
+     SVGA3dRect full_rect;
+-    uint32_t value;
++    uint8_t pixel[VMSVGA3D_CLEAR_PIXEL_MAX];
+     uint32_t bytes;
+     uint32_t i;
+ 
+     if (surface->multisample_count > 1 ||
+-        !vmsvga3d_clear_color_value(surface->format, color, &value, &bytes)) {
++        !vmsvga3d_clear_color_pixel(surface->format, color, pixel, &bytes)) {
+         return false;
+     }
+ 
+@@ -6242,8 +6394,6 @@ static bool vmsvga3d_clear_color_image(VMSVGA3DSurface *surface,
+ 
+     for (i = 0; i < rect_count; i++) {
+         SVGA3dRect rect;
+-        uint32_t y;
+-        uint32_t x;
+ 
+         if (!vmsvga3d_clear_rect(&rects[i], &image->size, &rect)) {
+             continue;
+@@ -6253,13 +6403,7 @@ static bool vmsvga3d_clear_color_image(VMSVGA3DSurface *surface,
+             continue;
+         }
+ 
+-        for (y = 0; y < rect.h; y++) {
+-            uint8_t *row = image->data + (uint64_t)(rect.y + y) * image->pitch +
+-                           (uint64_t)rect.x * bytes;
+-            for (x = 0; x < rect.w; x++) {
+-                vmsvga3d_store_le(row + (uint64_t)x * bytes, bytes, value);
+-            }
+-        }
++        vmsvga3d_fill_rect_pixel(image, &rect, bytes, pixel);
+     }
+ 
+     return true;
+@@ -6281,6 +6425,8 @@ static bool vmsvga3d_clear_depth_stencil_image(
+     uint64_t stencil_mask;
+     uint64_t depth_value = 0;
+     uint64_t stencil_value = 0;
++    uint64_t keep;
++    uint64_t set;
+     SVGA3dRect full_rect;
+     uint32_t i;
+ 
+@@ -6352,20 +6498,37 @@ static bool vmsvga3d_clear_depth_stencil_image(
+             continue;
+         }
+ 
++        /* Every bit of the pixel is replaced: plain fill. */
++        if (((clear_depth ? depth_mask : 0) | (clear_stencil ? stencil_mask : 0)) ==
++            vmsvga3d_bit_mask(bytes * 8)) {
++            vmsvga3d_fill_rect(image, &rect, bytes,
++                               (uint32_t)(depth_value | stencil_value));
++            continue;
++        }
++
++        keep = ~((clear_depth ? depth_mask : 0) | (clear_stencil ? stencil_mask : 0));
++        set = (clear_depth ? depth_value : 0) | (clear_stencil ? stencil_value : 0);
+         for (y = 0; y < rect.h; y++) {
+             uint8_t *row = image->data + (uint64_t)(rect.y + y) * image->pitch +
+                            (uint64_t)rect.x * bytes;
++
++            if (bytes == 4) {
++                for (x = 0; x < rect.w; x++) {
++                    uint32_t value;
++
++                    memcpy(&value, row + (uint64_t)x * 4, 4);
++                    value = le32_to_cpu(value);
++                    value = (uint32_t)(((uint64_t)value & keep) | set);
++                    value = cpu_to_le32(value);
++                    memcpy(row + (uint64_t)x * 4, &value, 4);
++                }
++                continue;
++            }
+             for (x = 0; x < rect.w; x++) {
+                 uint8_t *pixel = row + (uint64_t)x * bytes;
+                 uint32_t value = vmsvga3d_load_le(pixel, bytes);
+ 
+-                if (clear_depth) {
+-                    value = (uint32_t)(((uint64_t)value & ~depth_mask) | depth_value);
+-                }
+-                if (clear_stencil) {
+-                    value = (uint32_t)(((uint64_t)value & ~stencil_mask) |
+-                                       stencil_value);
+-                }
++                value = (uint32_t)(((uint64_t)value & keep) | set);
+                 vmsvga3d_store_le(pixel, bytes, value);
+             }
+         }
+@@ -9847,7 +10010,12 @@ static bool vmsvga3d_surface_dma_box(struct vmsvga_state_s *s,
+         return false;
+     }
+ 
+-    guest_plane_pitch = (uint64_t)image->size.height * guest_pitch;
++    /* The guest pitch is the distance between rows of blocks, so one slice
++     * holds ceil(height / block_height) of them (1/4 of the pixel rows for
++     * DXTn/BCn volume textures). */
++    guest_plane_pitch =
++        (uint64_t)((image->size.height + block_height - 1) / block_height) *
++        guest_pitch;
+ 
+     for (z = 0; z < blocks_z; z++) {
+         for (y = 0; y < blocks_y; y++) {
+@@ -10196,6 +10364,27 @@ static bool vmsvga3d_handle_intra_surface_copy(
+     return true;
+ }
+ 
++/*
++ * True when one of the boxes overwrites the whole image.  A write DMA like
++ * that does not need the host copy read back into the shadow first, which
++ * matters for resources the host can't read back (volume textures).
++ */
++static bool vmsvga3d_dma_boxes_cover_image(const VMSVGA3DSurfaceImage *image,
++                                           const SVGA3dCopyBox *boxes,
++                                           uint32_t box_count)
++{
++    uint32_t i;
++
++    for (i = 0; i < box_count; i++) {
++        if (boxes[i].x == 0 && boxes[i].y == 0 && boxes[i].z == 0 &&
++            boxes[i].w >= image->size.width && boxes[i].h >= image->size.height &&
++            boxes[i].d >= image->size.depth) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static bool vmsvga3d_handle_surface_dma(struct vmsvga_state_s *s,
+                                         uint32_t cmd, int32_t *len,
+                                         uint32_t fifo_start)
+@@ -10292,6 +10481,8 @@ static bool vmsvga3d_handle_surface_dma(struct vmsvga_state_s *s,
+ 
+     if (valid && box_count != 0 &&
+         accel != VMSVGA3D_D3D9_ACCEL_COMPLETE &&
++        !(body->transfer == SVGA3D_WRITE_HOST_VRAM &&
++          vmsvga3d_dma_boxes_cover_image(image, boxes, box_count)) &&
+         !vmsvga3d_surface_readback_to_shadow(
+             s, surface, image, subresource)) {
+         valid = false;
+diff --git a/hw/display/vmware_vga_3d_state.c b/hw/display/vmware_vga_3d_state.c
+index 3faf740..35e5524 100644
+--- a/hw/display/vmware_vga_3d_state.c
++++ b/hw/display/vmware_vga_3d_state.c
+@@ -1483,6 +1483,9 @@ static VMSVGA3DQueryWaitStatus vmsvga3d_state_query_wait(
+     return VMSVGA3D_QUERY_WAIT_READY;
+ }
+ 
++/* Total bytecode of all defined shaders (host RAM). */
++#define VMSVGA3D_SHADER_BUDGET_BYTES (128u * 1024u * 1024u)
++
+ static bool vmsvga3d_state_shader_define(
+     struct vmsvga_state_s *s, uint32_t cid, uint32_t shid,
+     SVGA3dShaderType type, uint32_t bytecode_size, const uint32_t *bytecode)
+@@ -1513,8 +1516,20 @@ static bool vmsvga3d_state_shader_define(
+         new_shader_bytes -= old_shader->bytecode_size;
+     }
+ 
+-    if (new_shader_bytes > SVGA3D_MAX_SHADER_MEMORY_BYTES ||
+-        bytecode_size > SVGA3D_MAX_SHADER_MEMORY_BYTES - new_shader_bytes) {
++    /* SVGA3D_MAX_SHADER_MEMORY_BYTES (8 MiB) bounds one shader above; the
++     * total of all defined shaders gets its own, larger budget.  Games
++     * define thousands of shaders (Halo Online passes 8 MiB in a match),
++     * and a refused define leaves the shader id unbound, so every draw
++     * using it is dropped. */
++    if (new_shader_bytes > VMSVGA3D_SHADER_BUDGET_BYTES ||
++        bytecode_size > VMSVGA3D_SHADER_BUDGET_BYTES - new_shader_bytes) {
++        static unsigned logged;
++
++        if (logged++ < 20) {
++            fprintf(stderr, "VMVGA-SHADER-BUDGET reject shid=%u type=%u size=%u "
++                    "used=%zu limit=%u\n", shid, type, bytecode_size,
++                    new_shader_bytes, (unsigned)VMSVGA3D_SHADER_BUDGET_BYTES);
++        }
+         return false;
+     }
+ 
+diff --git a/hw/display/vmware_vga_dxvk.c b/hw/display/vmware_vga_dxvk.c
+index 45c9d54..1021cfc 100644
+--- a/hw/display/vmware_vga_dxvk.c
++++ b/hw/display/vmware_vga_dxvk.c
+@@ -12079,6 +12079,9 @@ bool vmsvga3d_dxvk_surface_upload_level(
+     bool success = false;
+     const uint32_t intz =
+         VMSVGA3D_D3D9_MAKE_FOURCC('I', 'N', 'T', 'Z');
++    const uint32_t ati1 = VMSVGA3D_D3D9_MAKE_FOURCC('A', 'T', 'I', '1');
++    const uint32_t ati2 = VMSVGA3D_D3D9_MAKE_FOURCC('A', 'T', 'I', '2');
++    bool ati_linear = false;
+     bool direct_lock_texture;
+ 
+     if (!vmsvga3d_dxvk_ready(dxvk) || surface == NULL ||
+@@ -12248,8 +12251,16 @@ bool vmsvga3d_dxvk_surface_upload_level(
+     }
+ 
+     result = lock_rect(source_surface, &locked, NULL, 0);
++    /* D3D9 reports the pitch of the vendor ATI1/ATI2 (BC4/BC5) formats as if
++     * they were 8 bpp (pitch = width, one row per texel row), while the guest
++     * shadow holds 4x4 block rows.  Both layouts are tightly packed in the
++     * same order, so such levels are copied as one contiguous run. */
++    ati_linear = vmsvga3d_dxvk_succeeded(result) && locked.bits != NULL &&
++                 locked.pitch > 0 && (uint32_t)locked.pitch < row_bytes &&
++                 (surface->d3d9_format == ati1 || surface->d3d9_format == ati2);
+     if (!vmsvga3d_dxvk_succeeded(result) || locked.bits == NULL ||
+-        locked.pitch < 0 || (uint32_t)locked.pitch < row_bytes) {
++        locked.pitch < 0 ||
++        ((uint32_t)locked.pitch < row_bytes && !ati_linear)) {
+         if (vmsvga3d_dxvk_succeeded(result)) {
+             unlock_rect(source_surface);
+         }
+@@ -12258,9 +12269,16 @@ bool vmsvga3d_dxvk_surface_upload_level(
+ 
+     destination = locked.bits;
+     source = data;
+-    for (y = 0; y < rows; y++) {
+-        memcpy(destination + (size_t)y * (uint32_t)locked.pitch,
+-               source + (size_t)y * row_bytes, row_bytes);
++    if (ati_linear) {
++        /* Locked buffer: pitch bytes per texel row, 4 texel rows per block row. */
++        uint64_t total = (uint64_t)row_bytes * rows;
++        uint64_t avail = (uint64_t)(uint32_t)locked.pitch * rows * 4;
++        memcpy(destination, source, (size_t)MIN(total, avail));
++    } else {
++        for (y = 0; y < rows; y++) {
++            memcpy(destination + (size_t)y * (uint32_t)locked.pitch,
++                   source + (size_t)y * row_bytes, row_bytes);
++        }
+     }
+ 
+     result = unlock_rect(source_surface);
+diff --git a/hw/display/vmware_vga_gmr.c b/hw/display/vmware_vga_gmr.c
+index 1d3f38a..6274670 100644
+--- a/hw/display/vmware_vga_gmr.c
++++ b/hw/display/vmware_vga_gmr.c
+@@ -836,8 +836,42 @@ static void vmsvga_screen_trace_present_snapshot(struct vmsvga_state_s *s,
+             s->screen_handoff_active, s->svga_surface_bound);
+ }
+ 
++/*
++ * The console's DisplaySurface wraps scanout memory without owning it. Before
++ * vmvga frees or forgets memory the surface may point into (the legacy
++ * handoff mirror, a direct ScreenTarget scanout), swap in a placeholder, so a
++ * display refresh or a QMP screendump in between can't read freed memory.
++ * vmsvga_check_size() binds the real scanout again on the next update.
++ */
++static void vmsvga_console_release_storage(struct vmsvga_state_s *s,
++                                           const uint8_t *base, size_t size)
++{
++    DisplaySurface *surface;
++    const uint8_t *data;
++
++    if (s == NULL || base == NULL || s->vga.con == NULL) {
++        return;
++    }
++    surface = qemu_console_surface(s->vga.con);
++    if (surface == NULL || surface->image == NULL) {
++        return;
++    }
++    data = surface_data(surface);
++    if (data < base || (size != 0 ? data >= base + size : data != base)) {
++        return;
++    }
++    vmvga_console_set_surface(
++        s->vga.con,
++        qemu_create_placeholder_surface(surface_width(surface),
++                                        surface_height(surface),
++                                        "vmvga: display mode change"));
++    s->svga_surface_bound = false;
++}
++
+ static void vmsvga_screen_base_clear(struct vmsvga_state_s *s)
+ {
++    vmsvga_console_release_storage(s, s->screen_base, s->screen_base_size);
++    vmsvga_console_release_storage(s, s->screen_retired_base, 0);
+     g_clear_pointer(&s->screen_base, g_free);
+     g_clear_pointer(&s->screen_retired_base, g_free);
+ 
+@@ -997,6 +1031,8 @@ static void vmsvga_screen_direct_clear(struct vmsvga_state_s *s)
+         return;
+     }
+ 
++    vmsvga_console_release_storage(s, s->screen_direct_base,
++                                   s->screen_direct_size);
+     s->screen_direct_base = NULL;
+     s->screen_direct_size = 0;
+     s->screen_direct_stride = 0;
+diff --git a/hw/display/vmware_vga_vgpu9.c b/hw/display/vmware_vga_vgpu9.c
+index a29dccf..18676c4 100644
+--- a/hw/display/vmware_vga_vgpu9.c
++++ b/hw/display/vmware_vga_vgpu9.c
+@@ -162,6 +162,7 @@ enum {
+     D3D9_RS_COLORWRITEENABLE1 = 190,
+     D3D9_RS_COLORWRITEENABLE2 = 191,
+     D3D9_RS_COLORWRITEENABLE3 = 192,
++    D3D9_RS_SRGBWRITEENABLE = 194,
+     D3D9_RS_BLENDFACTOR = 193,
+     D3D9_RS_DEPTHBIAS = 195,
+     D3D9_RS_WRAP8 = 198,
+@@ -464,7 +465,6 @@ static bool vmsvga3d_d3d9_render_state_ignored(uint32_t state)
+     case SVGA3D_RS_FRONTWINDING:
+     case SVGA3D_RS_COORDINATETYPE:
+     case SVGA3D_RS_ZBIAS:
+-    case SVGA3D_RS_OUTPUTGAMMA:
+     case SVGA3D_RS_ZVISIBLE:
+     case SVGA3D_RS_TRANSPARENCYANTIALIAS:
+     case SVGA3D_RS_LINEWIDTH:
+@@ -586,6 +586,8 @@ SVGA3dSurface1Flags vmsvga3d_d3d9_normalize_surface_flags(
+     case SVGA3D_DXT3:
+     case SVGA3D_DXT4:
+     case SVGA3D_DXT5:
++    case SVGA3D_ATI1:
++    case SVGA3D_ATI2:
+     case SVGA3D_BUMPU8V8:
+     case SVGA3D_BUMPL6V5U5:
+     case SVGA3D_BUMPX8L8V8U8:
+@@ -760,13 +762,16 @@ static void vmsvga3d_d3d9_texture_plan(
+          * format supports it so a later target bind need not rematerialize the
+          * resource.  DXT textures cannot use that speculative path; keep only
+          * usage explicitly requested by the guest and avoid a guaranteed
+-         * CreateTexture failure before falling back to a usable texture. */
++         * CreateTexture failure before falling back to a usable texture.
++         * ATI1/ATI2 (BC4/BC5) are block-compressed too. */
+         switch (surface->format) {
+         case SVGA3D_DXT1:
+         case SVGA3D_DXT2:
+         case SVGA3D_DXT3:
+         case SVGA3D_DXT4:
+         case SVGA3D_DXT5:
++        case SVGA3D_ATI1:
++        case SVGA3D_ATI2:
+             primary_usage = plan->base_usage;
+             break;
+         default:
+@@ -1015,6 +1020,13 @@ vmsvga3d_d3d9_render_state(const SVGA3dRenderState *state,
+         plan->ops[0].state = D3D9_RS_DESTBLENDALPHA;
+         plan->ops[0].value = vmsvga3d_d3d9_blend(state->uintValue, D3D9_BLEND_ZERO);
+         break;
++    case SVGA3D_RS_OUTPUTGAMMA:
++        /* The guest driver sends D3DRS_SRGBWRITEENABLE as an output gamma:
++         * 1.0 for linear writes, 2.2 for sRGB.  Same convention as
++         * SVGA3D_TS_GAMMA for sampling. */
++        plan->ops[0].state = D3D9_RS_SRGBWRITEENABLE;
++        plan->ops[0].value = state->floatValue == 1.0f ? 0u : 1u;
++        break;
+     case SVGA3D_RS_ALPHAREF:
+         plan->ops[0].state = D3D9_RS_ALPHAREF;
+         plan->ops[0].value = (uint8_t)(state->floatValue * 255.0f);
+@@ -1565,6 +1577,49 @@ bool vmsvga3d_d3d9_vertex_layout(
+         stream_id++;
+     }
+ 
++    /* The SVGA protocol carries no D3D stream numbers, so streams are
++     * numbered in declaration order.  D3D9 forbids instance data
++     * (D3DSTREAMSOURCE_INSTANCEDATA) on stream 0; when the declaration lists
++     * an instanced buffer first, move the per-vertex streams to the front
++     * (keeping relative order) and renumber the elements to match. */
++    if (stream_id > 1 && stream_id <= SVGA3D_MAX_VERTEX_ARRAYS &&
++        (streams[0].frequency & 0x80000000u) != 0) {
++        VMSVGA3DD3D9VertexStream reordered[SVGA3D_MAX_VERTEX_ARRAYS];
++        uint32_t new_index[SVGA3D_MAX_VERTEX_ARRAYS];
++        uint32_t n = 0;
++        uint32_t i;
++
++        for (i = 0; i < stream_id; i++) {
++            if ((streams[i].frequency & 0x80000000u) == 0) {
++                new_index[i] = n;
++                reordered[n++] = streams[i];
++            }
++        }
++        if (n != 0) {
++            for (i = 0; i < stream_id; i++) {
++                if ((streams[i].frequency & 0x80000000u) != 0) {
++                    new_index[i] = n;
++                    reordered[n++] = streams[i];
++                }
++            }
++            memcpy(streams, reordered, sizeof(*streams) * stream_id);
++            for (i = 0; i < decl_count; i++) {
++                elements[i].stream = (uint16_t)new_index[elements[i].stream];
++            }
++            /* Keep the declaration sorted by stream (stable insertion sort). */
++            for (i = 1; i < decl_count; i++) {
++                VMSVGA3DD3D9VertexElement e = elements[i];
++                uint32_t j = i;
++
++                while (j > 0 && elements[j - 1].stream > e.stream) {
++                    elements[j] = elements[j - 1];
++                    j--;
++                }
++                elements[j] = e;
++            }
++        }
++    }
++
+     /* D3DDECL_END(): { 0xff, 0, D3DDECLTYPE_UNUSED(17), 0, 0, 0 }. */
+     elements[decl_count].stream = VMSVGA3D_D3D9_DECL_END_STREAM;
+     elements[decl_count].offset = 0;
+@@ -4043,6 +4098,9 @@ VMSVGA3DD3D9AccelResult vmsvga3d_d3d9_runtime_draw_primitives(
+         }
+         if (!vmsvga3d_dxvk_set_stream_frequency(
+                 s->dxvk, i, streams[i].frequency)) {
++            fprintf(stderr,
++                    "VMVGA-D3D9-DRAW stream-frequency-rejected stream=%u "
++                    "frequency=0x%08x\n", i, streams[i].frequency);
+             failure_stage = "set-stream-frequency";
+             goto out;
+         }

@@ -1,0 +1,85 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# /usr/bin/kvm: starts the VMs listed in /etc/qemu-vmvga/vmids with the vmvga
+# QEMU, and everything else with the stock QEMU and unchanged arguments.
+# If anything about the vmvga setup is missing, the stock QEMU is used.
+
+STOCK=/usr/bin/kvm.distrib            # Proxmox's own link, moved by dpkg-divert
+STOCK_BIN=/usr/bin/qemu-system-x86_64 # what that link points to
+VMIDS=/etc/qemu-vmvga/vmids
+NEW=/opt/qemu-vmvga/bin/qemu-system-x86_64
+NEW_LIB=/opt/qemu-vmvga/lib
+CONFIG=/etc/qemu-vmvga/config          # optional, may set VK_DRIVER_FILES
+RENDER=/dev/dri/renderD               # start of the GPU device names
+
+stock() {
+    [ -x "$STOCK" ] || STOCK=$STOCK_BIN
+    exec -a /usr/bin/kvm "$STOCK" "$@"
+}
+
+fallback() {
+    reason=$1; shift
+    logger -t qemu-vmvga -p daemon.warning -- "VM $vmid: $reason, using the stock QEMU without 3D" 2>/dev/null
+    stock "$@"
+}
+
+# VM ID: the argument after the first -id
+vmid= prev=
+for a in "$@"; do
+    if [ "$prev" = -id ]; then vmid=$a; break; fi
+    prev=$a
+done
+[[ $vmid =~ ^[0-9]+$ ]] || stock "$@"
+
+listed=
+if [ -r "$VMIDS" ]; then
+    while read -r id _ || [ -n "$id" ]; do
+        [ "${id%$'\r'}" = "$vmid" ] && listed=1
+    done <"$VMIDS"
+fi
+[ -n "$listed" ] || stock "$@"
+
+[ -x "$NEW" ] || fallback "$NEW is missing" "$@"
+compgen -G "$RENDER*" >/dev/null || fallback "no GPU in /dev/dri" "$@"
+icd=$(sed -n 's/^VK_DRIVER_FILES=//p' "$CONFIG" 2>/dev/null | tail -n 1)
+[ -z "$icd" ] || [ -r "$icd" ] || fallback "$icd is missing" "$@"
+for lib in libdxvk_d3d9.so.0 libdxvk_d3d11.so.0; do
+    [ -r "$NEW_LIB/$lib" ] || fallback "$NEW_LIB/$lib is missing" "$@"
+done
+"$NEW" --version >/dev/null 2>&1 </dev/null || fallback "$NEW does not run" "$@"
+
+args=() prev= vga= accel= vmport=
+for a in "$@"; do
+    case $prev in
+        -device)
+            if [[ $a == vmware-svga || $a == vmware-svga,* ]]; then
+                vga=1
+                if [[ $a == *,vgamem_mb=* ]]; then
+                    a=vmvga${a#vmware-svga}
+                else
+                    a=vmvga,vgamem_mb=16${a#vmware-svga}
+                fi
+            fi ;;
+        -machine|-M)
+            [[ ,$a == *,accel=* ]] && accel=1
+            [[ ,$a == *,vmport=* ]] && vmport=1 ;;
+    esac
+    [[ $a == -accel || $a == -enable-kvm ]] && accel=1
+    args+=("$a")
+    prev=$a
+done
+[ -n "$vga" ] || fallback "display type is not vmware" "$@"
+
+[ -n "$vmport" ] || args+=(-machine vmport=on)
+# QEMU only picks KVM by itself when the program is called "kvm"
+[ -n "$accel" ] || args+=(-accel kvm)
+
+unset DXVK_FILTER_DEVICE_NAME DXVK_FILTER_DEVICE_UUID   # these switch 3D off
+unset VK_DRIVER_FILES VK_ICD_FILENAMES
+export LD_LIBRARY_PATH=$NEW_LIB
+if [ -n "$icd" ]; then
+    export VK_DRIVER_FILES=$icd
+else
+    export VK_LOADER_DRIVERS_DISABLE='lvp_icd*'         # no software rendering
+fi
+exec "$NEW" "${args[@]}"

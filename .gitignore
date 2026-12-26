@@ -1,0 +1,7 @@
+*.deb
+.DS_Store
+# local notes, not part of the project
+/NOTES.md
+/PLAN.md
+/start-test-vm.py
+dist/
