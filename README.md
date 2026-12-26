@@ -121,7 +121,7 @@ The package puts its QEMU in `/opt/qemu-vmvga` and moves Proxmox's `/usr/bin/kvm
 
 ## How it's built
 
-GitHub Actions builds and tests every change. A change to `main` becomes a [release](../../releases).
+GitHub Actions builds and tests every pull request that affects the package or the build. When a change to the package reaches `main`, it becomes a [release](../../releases).
 
 [Renovate](https://docs.renovatebot.com/) opens a pull request when Proxmox's QEMU, vmvga or DXVK has a new version. All versions are in [versions.env](versions.env). For Proxmox's QEMU, the build uses the exact commit named in Proxmox's signed package.
 
